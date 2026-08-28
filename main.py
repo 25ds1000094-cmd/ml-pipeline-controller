@@ -10,14 +10,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 
-app = FastAPI(title="Content-Addressed ML Pipeline")
-
-
-# ============================================================
-# Configuration
-# ============================================================
+app = FastAPI(title="Content Addressed ML Pipeline")
 
 DB_PATH = os.environ.get("PIPELINE_DB", "pipeline.db")
+LOCK = threading.RLock()
 
 NODES = [
     "verify_data",
@@ -28,7 +24,7 @@ NODES = [
     "publish",
 ]
 
-PARENTS = {
+PARENT = {
     "verify_data": None,
     "prepare": "verify_data",
     "train": "prepare",
@@ -52,6 +48,13 @@ REQUIRED_INPUTS = [
     "publishConfig",
 ]
 
+STATUSES = {
+    "started",
+    "succeeded",
+    "retryable_failed",
+    "terminal_failed",
+}
+
 EVENT_FIELDS = {
     "eventId",
     "revision",
@@ -63,34 +66,140 @@ EVENT_FIELDS = {
     "receiptId",
 }
 
-STATUSES = {
-    "started",
-    "succeeded",
-    "retryable_failed",
-    "terminal_failed",
-}
-
-ERROR_CODES = {
-    "INVALID_REQUEST",
-    "INVALID_EVENT",
-    "EVENT_ID_CONFLICT",
-    "REVISION_CONFLICT",
-    "EVIDENCE_CONFLICT",
-    "STATUS_CONFLICT",
-}
-
 MAX_SAFE_INTEGER = 9007199254740991
 
-# One worker is used on Render, but this lock also makes batches
-# atomic if multiple requests arrive at the same time.
-STATE_LOCK = threading.RLock()
+
+# ============================================================
+# JSON helpers
+# ============================================================
+
+def compact_json(value: Any) -> str:
+    """
+    Compact canonical JSON.
+
+    Arrays retain their exact order.
+    Object keys are sorted so that semantically identical
+    metadata has one canonical representation.
+    """
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def sha256_json_array(values):
+    """
+    SHA-256 over UTF-8 compact JSON array.
+    """
+    text = compact_json(values)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 # ============================================================
-# SQLite persistence
+# Validation
 # ============================================================
 
-def db_connection():
+def safe_positive_integer(value):
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 1
+        and value <= MAX_SAFE_INTEGER
+    )
+
+
+def non_empty_string(value):
+    return isinstance(value, str) and len(value) > 0
+
+
+def conflict(code):
+    return JSONResponse(
+        status_code=409,
+        content={"error": code},
+    )
+
+
+def valid_request(body):
+    if not isinstance(body, dict):
+        return False
+
+    if not non_empty_string(body.get("session")):
+        return False
+
+    if not safe_positive_integer(body.get("revision")):
+        return False
+
+    if not isinstance(body.get("inputs"), dict):
+        return False
+
+    inputs = body["inputs"]
+
+    for name in REQUIRED_INPUTS:
+        if not non_empty_string(inputs.get(name)):
+            return False
+
+    if not isinstance(body.get("events"), list):
+        return False
+
+    return True
+
+
+def valid_event(event):
+    if not isinstance(event, dict):
+        return False
+
+    # Exactly eight fields.
+    if set(event.keys()) != EVENT_FIELDS:
+        return False
+
+    if not non_empty_string(event["eventId"]):
+        return False
+
+    if not safe_positive_integer(event["revision"]):
+        return False
+
+    if event["node"] not in NODES:
+        return False
+
+    if not safe_positive_integer(event["attempt"]):
+        return False
+
+    if event["status"] not in STATUSES:
+        return False
+
+    if not non_empty_string(event["key"]):
+        return False
+
+    if event["status"] == "succeeded":
+        if not non_empty_string(event["artifactDigest"]):
+            return False
+    else:
+        if event["artifactDigest"] is not None:
+            return False
+
+    # Only successful register/publish events have receipts.
+    if event["node"] in ("register", "publish"):
+        if event["status"] == "succeeded":
+            expected = f"receipt:{event['node']}:{event['key']}"
+            if event["receiptId"] != expected:
+                return False
+        else:
+            if event["receiptId"] is not None:
+                return False
+    else:
+        if event["receiptId"] is not None:
+            return False
+
+    return True
+
+
+# ============================================================
+# Persistent SQLite state
+# ============================================================
+
+def connection():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute(
         """
@@ -104,8 +213,8 @@ def db_connection():
     return conn
 
 
-def load_session(session: str):
-    conn = db_connection()
+def load_session(session):
+    conn = connection()
     try:
         row = conn.execute(
             "SELECT state FROM sessions WHERE session = ?",
@@ -120,15 +229,11 @@ def load_session(session: str):
         conn.close()
 
 
-def save_session(session: str, state: dict):
-    conn = db_connection()
+def save_session(session, state):
+    conn = connection()
+
     try:
-        encoded = json.dumps(
-            state,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+        encoded = compact_json(state)
 
         conn.execute(
             """
@@ -139,168 +244,39 @@ def save_session(session: str, state: dict):
             """,
             (session, encoded),
         )
+
         conn.commit()
     finally:
         conn.close()
 
 
 # ============================================================
-# JSON / hashing helpers
+# State creation
 # ============================================================
 
-def compact_json(value: Any) -> str:
-    """
-    Deterministic compact JSON.
-
-    sort_keys=True makes object comparisons deterministic.
-    Arrays keep their exact order.
-    """
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
-
-
-def sha256_text(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
-def content_key(values: list[str]) -> str:
-    """
-    SHA-256 over a compact JSON array.
-    """
-    return sha256_text(compact_json(values))
-
-
-# ============================================================
-# Validation helpers
-# ============================================================
-
-def is_safe_positive_integer(value: Any) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 1 <= value <= MAX_SAFE_INTEGER
-    )
-
-
-def is_non_empty_string(value: Any) -> bool:
-    return isinstance(value, str) and len(value) > 0
-
-
-def error_response(code: str):
-    return JSONResponse(
-        status_code=409,
-        content={"error": code},
-    )
-
-
-def validate_request_body(body: Any):
-    if not isinstance(body, dict):
-        return False
-
-    if not is_non_empty_string(body.get("session")):
-        return False
-
-    if not is_safe_positive_integer(body.get("revision")):
-        return False
-
-    inputs = body.get("inputs")
-
-    if not isinstance(inputs, dict):
-        return False
-
-    for name in REQUIRED_INPUTS:
-        if not is_non_empty_string(inputs.get(name)):
-            return False
-
-    if not isinstance(body.get("events"), list):
-        return False
-
-    return True
-
-
-def validate_event_shape(event: Any) -> bool:
-    if not isinstance(event, dict):
-        return False
-
-    # Event must contain exactly the eight listed fields.
-    if set(event.keys()) != EVENT_FIELDS:
-        return False
-
-    if not is_non_empty_string(event["eventId"]):
-        return False
-
-    if not is_safe_positive_integer(event["revision"]):
-        return False
-
-    if not is_non_empty_string(event["node"]):
-        return False
-
-    if not is_safe_positive_integer(event["attempt"]):
-        return False
-
-    if event["status"] not in STATUSES:
-        return False
-
-    if not is_non_empty_string(event["key"]):
-        return False
-
-    artifact = event["artifactDigest"]
-    receipt = event["receiptId"]
-
-    if event["status"] == "succeeded":
-        if not is_non_empty_string(artifact):
-            return False
-    else:
-        if artifact is not None:
-            return False
-
-    # Register/publish successful events require a receipt.
-    if (
-        event["status"] == "succeeded"
-        and event["node"] in {"register", "publish"}
-    ):
-        expected = f"receipt:{event['node']}:{event['key']}"
-        if receipt != expected:
-            return False
-    else:
-        if receipt is not None:
-            return False
-
-    return True
-
-
-# ============================================================
-# State helpers
-# ============================================================
-
-def empty_state(revision: int, inputs: dict) -> dict:
+def new_state(revision, inputs):
     return {
         "revision": revision,
         "inputs": copy.deepcopy(inputs),
 
-        # eventId -> canonical JSON representation
+        # eventId -> canonical event JSON
         "events": {},
 
-        # Current revision's node state.
+        # Current revision state.
         #
-        # Examples:
-        # {
-        #   "status": "started",
-        #   "attempt": 1,
-        #   "eventId": "e1",
-        #   "artifactDigest": None
+        # node -> {
+        #   status,
+        #   attempt,
+        #   eventId,
+        #   artifactDigest
         # }
-        "nodes": {},
+        "nodeStates": {},
 
-        # Successful content-addressed cache.
+        # Immutable successful cache.
         #
-        # cache[node][key] = {
-        #     artifactDigest: "...",
-        #     eventId: "..."
+        # node -> key -> {
+        #   artifactDigest,
+        #   eventId
         # }
         "cache": {
             node: {}
@@ -309,295 +285,293 @@ def empty_state(revision: int, inputs: dict) -> dict:
     }
 
 
-def node_state(state: dict, node: str):
-    return state["nodes"].get(node)
+# ============================================================
+# Cache helpers
+# ============================================================
 
-
-def cached_result(state: dict, node: str, key: str | None):
+def cache_entry(state, node, key):
     if key is None:
         return None
 
     return state["cache"][node].get(key)
 
 
+def cached_artifact(state, node, key):
+    entry = cache_entry(state, node, key)
+
+    if entry is None:
+        return None
+
+    return entry["artifactDigest"]
+
+
 # ============================================================
-# Dependency / key calculation
+# Dependency/key calculation
 # ============================================================
 
-def calculate_pipeline_information(state: dict):
+def calculate_dependencies(state):
     """
-    Walk from left to right.
+    IMPORTANT:
 
-    Returns:
-        info[node] = {
-            "ready": bool,
-            "key": str | None,
-            "dependencyDigests": dict,
-            "artifact": str | None
-        }
+    Keys are calculated from left to right.
+
+    A node's key is NULL unless its parent has a reusable
+    successful artifact.
+
+    The actual cache key formula follows the assignment exactly.
     """
 
     inputs = state["inputs"]
-
-    info = {}
+    result = {}
 
     # --------------------------------------------------------
     # verify_data
+    #
+    # [generation, checksum]
     # --------------------------------------------------------
 
-    verify_key = content_key([
+    verify_key = sha256_json_array([
         inputs["generation"],
         inputs["checksum"],
     ])
 
-    info["verify_data"] = {
-        "ready": True,
+    result["verify_data"] = {
         "key": verify_key,
-        "dependencyDigests": {
+        "ready": True,
+        "deps": {
             "generation": inputs["generation"],
             "checksum": inputs["checksum"],
             "cacheKey": verify_key,
         },
-        "artifact": None,
     }
+
+    verify_artifact = cached_artifact(
+        state,
+        "verify_data",
+        verify_key,
+    )
 
     # --------------------------------------------------------
     # prepare
+    #
+    # [canonicalData, prepareCode, prepareConfig]
+    #
+    # The key itself does not include verify_data's artifact,
+    # BUT it is not available until verify_data is reusable.
     # --------------------------------------------------------
 
-    verify_artifact = reusable_artifact(
-        state,
-        "verify_data",
-        info["verify_data"]["key"],
-    )
-
     if verify_artifact is None:
-        info["prepare"] = {
-            "ready": False,
+        result["prepare"] = {
             "key": None,
-            "dependencyDigests": {
+            "ready": False,
+            "deps": {
                 "canonicalData": inputs["canonicalData"],
                 "prepareCode": inputs["prepareCode"],
                 "prepareConfig": inputs["prepareConfig"],
                 "cacheKey": None,
             },
-            "artifact": None,
         }
     else:
-        prepare_key = content_key([
+        prepare_key = sha256_json_array([
             inputs["canonicalData"],
             inputs["prepareCode"],
             inputs["prepareConfig"],
         ])
 
-        info["prepare"] = {
-            "ready": True,
+        result["prepare"] = {
             "key": prepare_key,
-            "dependencyDigests": {
+            "ready": True,
+            "deps": {
                 "canonicalData": inputs["canonicalData"],
                 "prepareCode": inputs["prepareCode"],
                 "prepareConfig": inputs["prepareConfig"],
                 "cacheKey": prepare_key,
             },
-            "artifact": None,
         }
+
+    prepare_artifact = cached_artifact(
+        state,
+        "prepare",
+        result["prepare"]["key"],
+    )
 
     # --------------------------------------------------------
     # train
+    #
+    # [prepareArtifact, trainCode, trainConfig, runtime]
     # --------------------------------------------------------
 
-    prepare_artifact = reusable_artifact(
-        state,
-        "prepare",
-        info["prepare"]["key"],
-    )
-
     if prepare_artifact is None:
-        info["train"] = {
-            "ready": False,
+        result["train"] = {
             "key": None,
-            "dependencyDigests": {
+            "ready": False,
+            "deps": {
                 "prepareArtifact": None,
                 "trainCode": inputs["trainCode"],
                 "trainConfig": inputs["trainConfig"],
                 "runtime": inputs["runtime"],
                 "cacheKey": None,
             },
-            "artifact": None,
         }
     else:
-        train_key = content_key([
+        train_key = sha256_json_array([
             prepare_artifact,
             inputs["trainCode"],
             inputs["trainConfig"],
             inputs["runtime"],
         ])
 
-        info["train"] = {
-            "ready": True,
+        result["train"] = {
             "key": train_key,
-            "dependencyDigests": {
+            "ready": True,
+            "deps": {
                 "prepareArtifact": prepare_artifact,
                 "trainCode": inputs["trainCode"],
                 "trainConfig": inputs["trainConfig"],
                 "runtime": inputs["runtime"],
                 "cacheKey": train_key,
             },
-            "artifact": None,
         }
+
+    train_artifact = cached_artifact(
+        state,
+        "train",
+        result["train"]["key"],
+    )
 
     # --------------------------------------------------------
     # evaluate
+    #
+    # [trainArtifact, canonicalData, evaluateCode, evaluateConfig]
     # --------------------------------------------------------
 
-    train_artifact = reusable_artifact(
-        state,
-        "train",
-        info["train"]["key"],
-    )
-
     if train_artifact is None:
-        info["evaluate"] = {
-            "ready": False,
+        result["evaluate"] = {
             "key": None,
-            "dependencyDigests": {
+            "ready": False,
+            "deps": {
                 "trainArtifact": None,
                 "canonicalData": inputs["canonicalData"],
                 "evaluateCode": inputs["evaluateCode"],
                 "evaluateConfig": inputs["evaluateConfig"],
                 "cacheKey": None,
             },
-            "artifact": None,
         }
     else:
-        evaluate_key = content_key([
+        evaluate_key = sha256_json_array([
             train_artifact,
             inputs["canonicalData"],
             inputs["evaluateCode"],
             inputs["evaluateConfig"],
         ])
 
-        info["evaluate"] = {
-            "ready": True,
+        result["evaluate"] = {
             "key": evaluate_key,
-            "dependencyDigests": {
+            "ready": True,
+            "deps": {
                 "trainArtifact": train_artifact,
                 "canonicalData": inputs["canonicalData"],
                 "evaluateCode": inputs["evaluateCode"],
                 "evaluateConfig": inputs["evaluateConfig"],
                 "cacheKey": evaluate_key,
             },
-            "artifact": None,
         }
+
+    evaluate_artifact = cached_artifact(
+        state,
+        "evaluate",
+        result["evaluate"]["key"],
+    )
 
     # --------------------------------------------------------
     # register
+    #
+    # [evaluateArtifact, schemaDigest]
     # --------------------------------------------------------
 
-    evaluate_artifact = reusable_artifact(
-        state,
-        "evaluate",
-        info["evaluate"]["key"],
-    )
-
     if evaluate_artifact is None:
-        info["register"] = {
-            "ready": False,
+        result["register"] = {
             "key": None,
-            "dependencyDigests": {
+            "ready": False,
+            "deps": {
                 "evaluateArtifact": None,
                 "schemaDigest": inputs["schemaDigest"],
                 "cacheKey": None,
             },
-            "artifact": None,
         }
     else:
-        register_key = content_key([
+        register_key = sha256_json_array([
             evaluate_artifact,
             inputs["schemaDigest"],
         ])
 
-        info["register"] = {
-            "ready": True,
+        result["register"] = {
             "key": register_key,
-            "dependencyDigests": {
+            "ready": True,
+            "deps": {
                 "evaluateArtifact": evaluate_artifact,
                 "schemaDigest": inputs["schemaDigest"],
                 "cacheKey": register_key,
             },
-            "artifact": None,
         }
+
+    register_artifact = cached_artifact(
+        state,
+        "register",
+        result["register"]["key"],
+    )
 
     # --------------------------------------------------------
     # publish
+    #
+    # [registerArtifact, publishConfig]
     # --------------------------------------------------------
 
-    register_artifact = reusable_artifact(
-        state,
-        "register",
-        info["register"]["key"],
-    )
-
     if register_artifact is None:
-        info["publish"] = {
-            "ready": False,
+        result["publish"] = {
             "key": None,
-            "dependencyDigests": {
+            "ready": False,
+            "deps": {
                 "registerArtifact": None,
                 "publishConfig": inputs["publishConfig"],
                 "cacheKey": None,
             },
-            "artifact": None,
         }
     else:
-        publish_key = content_key([
+        publish_key = sha256_json_array([
             register_artifact,
             inputs["publishConfig"],
         ])
 
-        info["publish"] = {
-            "ready": True,
+        result["publish"] = {
             "key": publish_key,
-            "dependencyDigests": {
+            "ready": True,
+            "deps": {
                 "registerArtifact": register_artifact,
                 "publishConfig": inputs["publishConfig"],
                 "cacheKey": publish_key,
             },
-            "artifact": None,
         }
 
-    return info
-
-
-def reusable_artifact(state: dict, node: str, key: str | None):
-    """
-    A node is reusable if its current key has a successful cache entry.
-    """
-    if key is None:
-        return None
-
-    cached = cached_result(state, node, key)
-
-    if cached is None:
-        return None
-
-    return cached["artifactDigest"]
+    return result
 
 
 # ============================================================
 # Event processing
 # ============================================================
 
-def process_event(state: dict, event: dict):
+def process_event(state, event):
     """
     Returns:
-        "accepted"
-        "ignored"
-        or raises ValueError(error_code)
+        accepted
+        ignored
+
+    Raises:
+        ValueError(error code)
     """
 
     # --------------------------------------------------------
-    # Wrong revision = stale event.
+    # Older revision events are stale and ignored.
     # --------------------------------------------------------
 
     if event["revision"] != state["revision"]:
@@ -605,48 +579,54 @@ def process_event(state: dict, event: dict):
 
     node = event["node"]
 
-    # Wrong node is ignored.
-    if node not in NODES:
-        return "ignored"
-
-    # Calculate current keys before processing.
-    info = calculate_pipeline_information(state)
-    current_key = info[node]["key"]
-
-    # Wrong key is ignored.
-    if current_key is None or event["key"] != current_key:
-        return "ignored"
-
-    # Parent must be reusable.
-    if not info[node]["ready"]:
-        return "ignored"
-
     # --------------------------------------------------------
-    # Event ID handling
+    # Event ID is global within a session.
     # --------------------------------------------------------
 
-    canonical_event = compact_json(event)
+    canonical = compact_json(event)
 
-    previous_event = state["events"].get(event["eventId"])
+    if event["eventId"] in state["events"]:
+        old = state["events"][event["eventId"]]
 
-    if previous_event is not None:
-        if previous_event == canonical_event:
+        if old == canonical:
             # Exact replay.
             return "ignored"
 
         raise ValueError("EVENT_ID_CONFLICT")
 
     # --------------------------------------------------------
-    # Successful cache already exists.
+    # Calculate the CURRENT key.
     # --------------------------------------------------------
 
-    cached = cached_result(
+    deps = calculate_dependencies(state)
+    current_key = deps[node]["key"]
+
+    # Wrong/unavailable key is ignored.
+    if current_key is None:
+        return "ignored"
+
+    if event["key"] != current_key:
+        return "ignored"
+
+    # --------------------------------------------------------
+    # Parent-gated processing.
+    # --------------------------------------------------------
+
+    if not deps[node]["ready"]:
+        return "ignored"
+
+    # --------------------------------------------------------
+    # Existing successful cache is immutable.
+    # --------------------------------------------------------
+
+    cached = cache_entry(
         state,
         node,
         current_key,
     )
 
     if cached is not None:
+
         if event["status"] == "succeeded":
             if event["artifactDigest"] != cached["artifactDigest"]:
                 raise ValueError("EVIDENCE_CONFLICT")
@@ -654,40 +634,39 @@ def process_event(state: dict, event: dict):
         raise ValueError("STATUS_CONFLICT")
 
     # --------------------------------------------------------
-    # Current state
+    # Current attempt state.
     # --------------------------------------------------------
 
-    previous = node_state(state, node)
+    previous = state["nodeStates"].get(node)
 
-    status = event["status"]
-    attempt = event["attempt"]
-
-    # --------------------------------------------------------
-    # No previous state
-    # --------------------------------------------------------
-
+    # No current state.
     if previous is None:
-        if status == "started" and attempt == 1:
-            state["nodes"][node] = {
+
+        # Only started(1) can begin a node.
+        if (
+            event["status"] == "started"
+            and event["attempt"] == 1
+        ):
+            state["nodeStates"][node] = {
                 "status": "started",
                 "attempt": 1,
                 "eventId": event["eventId"],
                 "artifactDigest": None,
             }
 
-            state["events"][event["eventId"]] = canonical_event
+            state["events"][event["eventId"]] = canonical
+
             return "accepted"
 
-        # Completion or attempt > 1 without start is ignored.
+        # A success/failure without the initial start is ignored.
         return "ignored"
 
     previous_status = previous["status"]
     previous_attempt = previous["attempt"]
+    attempt = event["attempt"]
+    status = event["status"]
 
-    # --------------------------------------------------------
-    # Lower attempt = ignored
-    # --------------------------------------------------------
-
+    # Lower attempt is stale.
     if attempt < previous_attempt:
         return "ignored"
 
@@ -696,43 +675,50 @@ def process_event(state: dict, event: dict):
     # --------------------------------------------------------
 
     if previous_status == "started":
-        if status in {"succeeded", "retryable_failed", "terminal_failed"}:
-            if attempt != previous_attempt:
-                raise ValueError("STATUS_CONFLICT")
 
-            if status == "succeeded":
-                artifact = event["artifactDigest"]
+        # Completion must finish the SAME attempt.
+        if attempt != previous_attempt:
+            raise ValueError("STATUS_CONFLICT")
 
-                # Permanently bind this key to its first artifact.
-                state["cache"][node][current_key] = {
-                    "artifactDigest": artifact,
-                    "eventId": event["eventId"],
-                }
+        if status == "succeeded":
+            artifact = event["artifactDigest"]
 
-                state["nodes"][node] = {
-                    "status": "succeeded",
-                    "attempt": attempt,
-                    "eventId": event["eventId"],
-                    "artifactDigest": artifact,
-                }
+            # First successful artifact permanently owns key.
+            state["cache"][node][current_key] = {
+                "artifactDigest": artifact,
+                "eventId": event["eventId"],
+            }
 
-            elif status == "retryable_failed":
-                state["nodes"][node] = {
-                    "status": "retryable_failed",
-                    "attempt": attempt,
-                    "eventId": event["eventId"],
-                    "artifactDigest": None,
-                }
+            state["nodeStates"][node] = {
+                "status": "succeeded",
+                "attempt": attempt,
+                "eventId": event["eventId"],
+                "artifactDigest": artifact,
+            }
 
-            else:
-                state["nodes"][node] = {
-                    "status": "terminal_failed",
-                    "attempt": attempt,
-                    "eventId": event["eventId"],
-                    "artifactDigest": None,
-                }
+            state["events"][event["eventId"]] = canonical
+            return "accepted"
 
-            state["events"][event["eventId"]] = canonical_event
+        if status == "retryable_failed":
+            state["nodeStates"][node] = {
+                "status": "retryable_failed",
+                "attempt": attempt,
+                "eventId": event["eventId"],
+                "artifactDigest": None,
+            }
+
+            state["events"][event["eventId"]] = canonical
+            return "accepted"
+
+        if status == "terminal_failed":
+            state["nodeStates"][node] = {
+                "status": "terminal_failed",
+                "attempt": attempt,
+                "eventId": event["eventId"],
+                "artifactDigest": None,
+            }
+
+            state["events"][event["eventId"]] = canonical
             return "accepted"
 
         raise ValueError("STATUS_CONFLICT")
@@ -742,15 +728,19 @@ def process_event(state: dict, event: dict):
     # --------------------------------------------------------
 
     if previous_status == "retryable_failed":
-        if status == "started" and attempt == previous_attempt + 1:
-            state["nodes"][node] = {
+
+        if (
+            status == "started"
+            and attempt == previous_attempt + 1
+        ):
+            state["nodeStates"][node] = {
                 "status": "started",
                 "attempt": attempt,
                 "eventId": event["eventId"],
                 "artifactDigest": None,
             }
 
-            state["events"][event["eventId"]] = canonical_event
+            state["events"][event["eventId"]] = canonical
             return "accepted"
 
         raise ValueError("STATUS_CONFLICT")
@@ -763,7 +753,8 @@ def process_event(state: dict, event: dict):
         raise ValueError("STATUS_CONFLICT")
 
     # --------------------------------------------------------
-    # succeeded
+    # succeeded without cache should never normally occur,
+    # because successful events are immediately cached.
     # --------------------------------------------------------
 
     if previous_status == "succeeded":
@@ -776,48 +767,46 @@ def process_event(state: dict, event: dict):
 # Response generation
 # ============================================================
 
-def determine_node_response(state: dict, node: str, info: dict):
-    key = info[node]["key"]
-
-    previous = node_state(state, node)
-
-    # --------------------------------------------------------
-    # Cached success
-    # --------------------------------------------------------
-
-    if key is not None:
-        cached = cached_result(state, node, key)
-
-        if cached is not None:
-            return {
-                "node": node,
-                "action": "reuse",
-                "reasonCodes": ["CACHE_HIT"],
-                "dependencyDigests": info[node]["dependencyDigests"],
-                "triggeringEventIds": [cached["eventId"]],
-            }
+def node_response(state, node, deps):
+    key = deps[node]["key"]
+    previous = state["nodeStates"].get(node)
 
     # --------------------------------------------------------
-    # Current state
+    # Successful cache always wins.
+    # --------------------------------------------------------
+
+    cached = cache_entry(
+        state,
+        node,
+        key,
+    )
+
+    if cached is not None:
+        return {
+            "node": node,
+            "action": "reuse",
+            "reasonCodes": ["CACHE_HIT"],
+            "dependencyDigests": deps[node]["deps"],
+            "triggeringEventIds": [
+                cached["eventId"]
+            ],
+        }
+
+    # --------------------------------------------------------
+    # Current running state.
     # --------------------------------------------------------
 
     if previous is not None:
+
         if previous["status"] == "started":
             return {
                 "node": node,
                 "action": "block",
                 "reasonCodes": ["RUNNING"],
-                "dependencyDigests": info[node]["dependencyDigests"],
-                "triggeringEventIds": [previous["eventId"]],
-            }
-
-        if previous["status"] == "terminal_failed":
-            return {
-                "node": node,
-                "action": "block",
-                "reasonCodes": ["TERMINAL_FAILURE"],
-                "dependencyDigests": info[node]["dependencyDigests"],
-                "triggeringEventIds": [previous["eventId"]],
+                "dependencyDigests": deps[node]["deps"],
+                "triggeringEventIds": [
+                    previous["eventId"]
+                ],
             }
 
         if previous["status"] == "retryable_failed":
@@ -825,24 +814,43 @@ def determine_node_response(state: dict, node: str, info: dict):
                 "node": node,
                 "action": "rerun",
                 "reasonCodes": ["RETRYABLE_FAILURE"],
-                "dependencyDigests": info[node]["dependencyDigests"],
-                "triggeringEventIds": [previous["eventId"]],
+                "dependencyDigests": deps[node]["deps"],
+                "triggeringEventIds": [
+                    previous["eventId"]
+                ],
+            }
+
+        if previous["status"] == "terminal_failed":
+            return {
+                "node": node,
+                "action": "block",
+                "reasonCodes": ["TERMINAL_FAILURE"],
+                "dependencyDigests": deps[node]["deps"],
+                "triggeringEventIds": [
+                    previous["eventId"]
+                ],
             }
 
     # --------------------------------------------------------
-    # Dependency isn't ready.
+    # Parent gating.
     # --------------------------------------------------------
 
-    parent = PARENTS[node]
+    parent = PARENT[node]
 
     if parent is not None:
-        parent_response = determine_node_response(
+
+        parent_response = node_response(
             state,
             parent,
-            info,
+            deps,
         )
 
-        if parent_response["reasonCodes"] == ["TERMINAL_FAILURE"]:
+        parent_reason = parent_response["reasonCodes"][0]
+
+        if parent_reason in (
+            "TERMINAL_FAILURE",
+            "UPSTREAM_TERMINAL",
+        ):
             reason = "UPSTREAM_TERMINAL"
         else:
             reason = "UPSTREAM_PENDING"
@@ -851,161 +859,187 @@ def determine_node_response(state: dict, node: str, info: dict):
             "node": node,
             "action": "block",
             "reasonCodes": [reason],
-            "dependencyDigests": info[node]["dependencyDigests"],
-            "triggeringEventIds": parent_response["triggeringEventIds"],
+            "dependencyDigests": deps[node]["deps"],
+            "triggeringEventIds": parent_response[
+                "triggeringEventIds"
+            ],
         }
 
     # --------------------------------------------------------
-    # Ready without cache.
+    # Ready, no cache.
     # --------------------------------------------------------
 
     return {
         "node": node,
         "action": "rerun",
         "reasonCodes": ["CACHE_MISS"],
-        "dependencyDigests": info[node]["dependencyDigests"],
+        "dependencyDigests": deps[node]["deps"],
         "triggeringEventIds": [],
     }
 
 
-def make_response(state: dict, accepted_ids, ignored_ids):
-    info = calculate_pipeline_information(state)
-
-    nodes = []
-
-    for node in NODES:
-        nodes.append(
-            determine_node_response(
-                state,
-                node,
-                info,
-            )
-        )
+def make_response(state, accepted, ignored):
+    deps = calculate_dependencies(state)
 
     return {
         "revision": state["revision"],
-        "acceptedEventIds": accepted_ids,
-        "ignoredEventIds": ignored_ids,
-        "nodes": nodes,
+        "acceptedEventIds": accepted,
+        "ignoredEventIds": ignored,
+        "nodes": [
+            node_response(state, node, deps)
+            for node in NODES
+        ],
     }
 
 
 # ============================================================
-# HTTP endpoint
+# HTTP
 # ============================================================
 
 @app.get("/")
 async def root():
     return {
         "service": "content-addressed-ml-pipeline",
-        "endpoint": "POST /pipeline",
         "status": "ok",
     }
 
 
 @app.post("/pipeline")
 async def pipeline(request: Request):
+
     # --------------------------------------------------------
-    # Parse JSON manually so malformed requests can return
-    # exactly the assignment's required 409 response.
+    # JSON parsing
     # --------------------------------------------------------
 
     try:
-        content_type = request.headers.get("content-type", "")
+        content_type = request.headers.get(
+            "content-type",
+            "",
+        )
 
         if "application/json" not in content_type:
-            return error_response("INVALID_REQUEST")
+            return conflict("INVALID_REQUEST")
 
         raw = await request.body()
-        body = json.loads(raw.decode("utf-8"))
+
+        body = json.loads(
+            raw.decode("utf-8")
+        )
 
     except Exception:
-        return error_response("INVALID_REQUEST")
+        return conflict("INVALID_REQUEST")
 
-    if not validate_request_body(body):
-        return error_response("INVALID_REQUEST")
+    if not valid_request(body):
+        return conflict("INVALID_REQUEST")
 
     session = body["session"]
-    request_revision = body["revision"]
+    revision = body["revision"]
     inputs = body["inputs"]
     events = body["events"]
 
     # --------------------------------------------------------
-    # Serialize access to a session and make the whole batch
-    # atomic.
+    # Lock makes the complete batch atomic.
     # --------------------------------------------------------
 
-    with STATE_LOCK:
-        existing = load_session(session)
+    with LOCK:
+
+        old = load_session(session)
 
         # ----------------------------------------------------
-        # First request for this session.
+        # First request for session.
         # ----------------------------------------------------
 
-        if existing is None:
-            state = empty_state(
-                request_revision,
+        if old is None:
+
+            state = new_state(
+                revision,
                 inputs,
             )
 
-        else:
-            current_revision = existing["revision"]
+        # ----------------------------------------------------
+        # Same revision.
+        # ----------------------------------------------------
 
-            # Same revision: inputs must be identical.
-            if request_revision == current_revision:
-                if compact_json(inputs) != compact_json(
-                    existing["inputs"]
-                ):
-                    return error_response(
-                        "REVISION_CONFLICT"
-                    )
+        elif revision == old["revision"]:
 
-                state = copy.deepcopy(existing)
-
-            # Newer revision replaces current pipeline state,
-            # but successful cache entries survive.
-            elif request_revision > current_revision:
-                state = empty_state(
-                    request_revision,
-                    inputs,
+            if compact_json(inputs) != compact_json(
+                old["inputs"]
+            ):
+                return conflict(
+                    "REVISION_CONFLICT"
                 )
 
-                state["cache"] = copy.deepcopy(
-                    existing["cache"]
-                )
-
-            # Older request is stale. Keep the current state.
-            else:
-                state = copy.deepcopy(existing)
-
-        accepted_ids = []
-        ignored_ids = []
+            state = copy.deepcopy(old)
 
         # ----------------------------------------------------
-        # Validate and process events in input order.
+        # New revision.
         #
-        # We only save `state` after ALL events succeed.
-        # Therefore a conflict rolls the entire batch back.
+        # Current attempts and terminal states disappear.
+        # Successful cache survives.
         # ----------------------------------------------------
 
-        for event in events:
+        elif revision > old["revision"]:
 
-            if not validate_event_shape(event):
-                return error_response("INVALID_EVENT")
-
-            result = process_event(
-                state,
-                event,
+            state = new_state(
+                revision,
+                inputs,
             )
 
-            if result == "accepted":
-                accepted_ids.append(event["eventId"])
-
-            else:
-                ignored_ids.append(event["eventId"])
+            state["cache"] = copy.deepcopy(
+                old["cache"]
+            )
 
         # ----------------------------------------------------
-        # Save only after the complete batch succeeds.
+        # Older revision request.
+        #
+        # The current revision remains authoritative.
+        # ----------------------------------------------------
+
+        else:
+
+            state = copy.deepcopy(old)
+
+        accepted = []
+        ignored = []
+
+        # ----------------------------------------------------
+        # Process events in EXACT input order.
+        #
+        # Nothing is written to SQLite until ALL events pass.
+        # ----------------------------------------------------
+
+        try:
+
+            for event in events:
+
+                if not valid_event(event):
+                    return conflict(
+                        "INVALID_EVENT"
+                    )
+
+                result = process_event(
+                    state,
+                    event,
+                )
+
+                if result == "accepted":
+                    accepted.append(
+                        event["eventId"]
+                    )
+                else:
+                    ignored.append(
+                        event["eventId"]
+                    )
+
+        except ValueError as exc:
+
+            # IMPORTANT:
+            # We have NOT saved `state`, so the complete batch
+            # automatically rolls back.
+            return conflict(str(exc))
+
+        # ----------------------------------------------------
+        # Persist only after entire batch succeeds.
         # ----------------------------------------------------
 
         save_session(
@@ -1015,6 +1049,6 @@ async def pipeline(request: Request):
 
         return make_response(
             state,
-            accepted_ids,
-            ignored_ids,
+            accepted,
+            ignored,
         )
