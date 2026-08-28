@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: ml-pipeline-controller
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    numInstances: 1
